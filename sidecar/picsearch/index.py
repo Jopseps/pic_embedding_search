@@ -35,6 +35,7 @@ from PIL import Image
 from . import dates, imaging, paths
 from .embed import BATCH_SIZE, Embedder
 from .ocr import OcrEngine, OcrError
+from .pace import Pace
 from .store import Store
 
 log = logging.getLogger(__name__)
@@ -74,6 +75,9 @@ class IndexStatus:
     paused: bool = False
     current_file: str = ""
     running: bool = False
+    # What the work is doing right now: walking | checking | reading | embedding
+    # | ocr, or "" when idle. The numbers above mean different things per stage.
+    stage: str = ""
     errors: list[str] = field(default_factory=list)
 
     def as_wire(self) -> dict:
@@ -85,6 +89,7 @@ class IndexStatus:
             "paused": self.paused,
             "currentFile": self.current_file,
             "running": self.running,
+            "stage": self.stage,
         }
 
 
@@ -253,10 +258,33 @@ class Indexer:
             self._pause.clear()
         self._emit("index", self.status.as_wire())
 
-    def _wait_while_paused(self) -> None:
+    def _wait_while_paused(self, pace: Pace | None = None) -> None:
         # Polled rather than waited on: `stop()` has to be able to cut it short.
+        began = time.monotonic()
         while(self._pause.is_set() and not self._stop.is_set()):
             time.sleep(0.15)
+        if(pace is not None):
+            pace.idle(time.monotonic() - began)
+
+    def _stage(self, name: str) -> None:
+        """Say what is happening. Emits at once on a change: the batch that
+        follows blocks for seconds, and nothing else can emit while it does."""
+        if(self.status.stage != name):
+            self.status.stage = name
+            self._emit("index", self.status.as_wire())
+
+    def _progress(self, pace: Pace, done: int, total: int, force: bool = False) -> None:
+        """`done` is work that has *finished*. Rate and ETA come from `pace`."""
+        pace.tick(done)
+        self.status.rate = pace.rate
+        self.status.eta_sec = pace.eta(total - done)
+        if(force or pace.due()):
+            self._emit("index", self.status.as_wire())
+
+    def _idle(self) -> None:
+        self.status.running = False
+        self.status.current_file = ""
+        self.status.stage = ""
 
     def join(self, timeout: float | None = None) -> None:
         t = self._thread
@@ -287,7 +315,7 @@ class Indexer:
         report = ScanReport()
         # Before the walk: a big folder takes a while to list, and the UI read
         # the previous run's finished status as "Up to date" the whole time.
-        self.status = IndexStatus(running=True, paused=self._pause.is_set())
+        self.status = IndexStatus(running=True, paused=self._pause.is_set(), stage="walking")
         self._emit("index", self.status.as_wire())
         # `running` must come down however this ends: an exception out of the GPU
         # batch left it set, and every later scan, watcher flush and swap
@@ -304,7 +332,8 @@ class Indexer:
                     candidates.append(p)
 
             self.status = IndexStatus(
-                total=len(candidates), running=True, paused=self._pause.is_set()
+                total=len(candidates), running=True, paused=self._pause.is_set(),
+                stage="checking",
             )
             self._emit("index", self.status.as_wire())
             self._ingest_many(candidates, report)
@@ -324,11 +353,44 @@ class Indexer:
             if(not self._stop.is_set()):
                 report.ocred += self.ocr_missing()
         finally:
-            self.status.running = False
-            self.status.current_file = ""
+            self._idle()
         self._emit("index", self.status.as_wire())
         self._emit("scan-complete", self._complete_payload(report))
         return report
+
+    def _skip_unchanged(self, candidates: Sequence[Path], report: ScanReport) -> list[Path]:
+        """The cheap pass: drop what the `(path, mtime, size)` check already
+        knows needs nothing, and return the files that do.
+
+        Doing this first is what makes the total, the rate and the ETA describe
+        work that will really happen. A rescan of a 20k library with 50 new
+        photos is a 50-photo job; counting it as 20,050 equal files averaged
+        the instant skips into the rate and promised a finish in seconds.
+        """
+        fresh: list[Path] = []
+        total = len(candidates)
+        pace = Pace()
+        pace.tick(0)
+        for k, path in enumerate(candidates, start=1):
+            if(self._stop.is_set()):
+                break
+            self._wait_while_paused(pace)
+            try:
+                st = path.stat()
+                unchanged = self.store.is_unchanged(str(path), st.st_mtime, st.st_size)
+                if(unchanged):
+                    self._restore_thumbnails(path)
+            except Exception:
+                # `_ingest_one` meets the same error and reports it with the path.
+                unchanged = False
+            if(unchanged):
+                report.scanned += 1
+                report.skipped += 1
+            else:
+                fresh.append(path)
+            self.status.current = k
+            self._progress(pace, k, total)
+        return fresh
 
     def _ingest_many(self, candidates: Sequence[Path], report: ScanReport) -> None:
         """The ingest loop itself, shared by the folder scan and the watcher.
@@ -337,26 +399,37 @@ class Indexer:
         watcher batch behaves exactly like a very small scan: same events, same
         batch size, same ceiling on full-resolution decodes in flight.
 
-        The caller owns `self.status` — it sets the total and clears `running`
-        — because a scan counts a walk this does not know about.
+        The caller owns `self.status` — it clears `running` — but the total is
+        set here, after `_skip_unchanged` has said how much work there is.
+        `current` counts photos that are *finished* (embedded, not merely
+        decoded), so the rate and the ETA are measured on the thing the user
+        is waiting for.
         """
-        total = len(candidates)
-        started = time.monotonic()
+        fresh = self._skip_unchanged(candidates, report)
+        total = len(fresh)
+        self.status.total = total
+        self.status.current = 0
+        self.status.rate = 0.0
+        self.status.eta_sec = 0.0
+        self._stage("reading")
 
+        pace = Pace()
+        pace.tick(0)
         batch_ids: list[int] = []
         batch_imgs: list[Image.Image] = []
         pending: deque[PendingOcr] = deque()
+        reached = 0
 
         with ThreadPoolExecutor(
             max_workers=OCR_WORKERS, thread_name_prefix="picsearch-ocr"
         ) as pool:
-            for i, path in enumerate(candidates, start=1):
+            for i, path in enumerate(fresh, start=1):
                 if(self._stop.is_set()):
                     break
-                self._wait_while_paused()
+                self._wait_while_paused(pace)
 
                 report.scanned += 1
-                self.status.current = i
+                reached = i
                 self.status.current_file = path.name
 
                 try:
@@ -365,34 +438,35 @@ class Indexer:
                     msg = f"{path}: {exc}"
                     log.warning("ingest failed %s", msg)
                     report.errors.append(msg)
-                    continue
-
-                if(outcome is None):
-                    report.skipped += 1
                 else:
-                    report.ingested += 1
-                    batch_ids.append(outcome.image_id)
-                    batch_imgs.append(outcome.small)
-                    if(outcome.ocr_image is not None):
-                        self._ocr_submit(pool, pending, outcome.image_id, outcome.ocr_image)
-                        if(len(pending) >= OCR_INFLIGHT):
-                            report.ocred += self._ocr_drain(
-                                pending, report.errors, keep=OCR_WORKERS
-                            )
-                    if(len(batch_imgs) >= BATCH_SIZE):
-                        report.embedded += self._flush(batch_ids, batch_imgs)
-                        batch_ids, batch_imgs = [], []
+                    if(outcome is None):
+                        report.skipped += 1
+                    else:
+                        report.ingested += 1
+                        batch_ids.append(outcome.image_id)
+                        batch_imgs.append(outcome.small)
+                        if(outcome.ocr_image is not None):
+                            self._ocr_submit(pool, pending, outcome.image_id, outcome.ocr_image)
+                            if(len(pending) >= OCR_INFLIGHT):
+                                self._stage("ocr")
+                                report.ocred += self._ocr_drain(
+                                    pending, report.errors, keep=OCR_WORKERS
+                                )
+                        if(len(batch_imgs) >= BATCH_SIZE):
+                            self._stage("embedding")
+                            report.embedded += self._flush(batch_ids, batch_imgs)
+                            batch_ids, batch_imgs = [], []
+                        self._stage("reading")
 
-                elapsed = time.monotonic() - started
-                self.status.rate = (i / elapsed) if elapsed > 0 else 0.0
-                remaining = max(0, total - i)
-                self.status.eta_sec = (
-                    (remaining / self.status.rate) if self.status.rate > 0 else 0.0
-                )
-                if(i % 10 == 0 or i == total):
-                    self._emit("index", self.status.as_wire())
+                finished = i - len(batch_imgs)
+                self.status.current = finished
+                self._progress(pace, finished, total)
 
+            self.status.current = reached
+            self.status.eta_sec = 0.0
+            self._stage("embedding")
             report.embedded += self._flush(batch_ids, batch_imgs)
+            self._stage("ocr")
             report.ocred += self._ocr_drain(pending, report.errors)
 
     def _complete_payload(self, report: ScanReport) -> dict:
@@ -488,13 +562,13 @@ class Indexer:
         report = ScanReport()
         try:
             self.status = IndexStatus(
-                total=len(candidates), running=True, paused=self._pause.is_set()
+                total=len(candidates), running=True, paused=self._pause.is_set(),
+                stage="checking",
             )
             self._emit("index", self.status.as_wire())
             self._ingest_many(candidates, report)
         finally:
-            self.status.running = False
-            self.status.current_file = ""
+            self._idle()
         self._emit("index", self.status.as_wire())
         self._emit("scan-complete", self._complete_payload(report))
         return report
@@ -633,9 +707,11 @@ class Indexer:
         self.status.current = 0
         self.status.rate = 0.0
         self.status.eta_sec = 0.0
+        self.status.stage = "ocr"
         self._emit("index", self.status.as_wire())
 
-        started = time.monotonic()
+        pace = Pace()
+        pace.tick(0)
         done = 0
         errors: list[str] = []
         pending: deque[PendingOcr] = deque()
@@ -645,7 +721,7 @@ class Indexer:
             for n, image_id in enumerate(ids, start=1):
                 if(self._stop.is_set()):
                     break
-                self._wait_while_paused()
+                self._wait_while_paused(pace)
                 row = self.store.image_by_id(image_id)
                 if(row is None):
                     continue
@@ -656,21 +732,15 @@ class Indexer:
                     log.warning("OCR decode failed %s: %s", row["path"], exc)
                     continue
 
-                self.status.current = n
                 self.status.current_file = Path(row["path"]).name
-                # Counts submissions, so it runs up to OCR_INFLIGHT ahead of
-                # what is actually written. Over 200 screenshots that is noise,
-                # and a progress bar that never moves is worse.
-                elapsed = time.monotonic() - started
-                self.status.rate = (n / elapsed) if elapsed > 0 else 0.0
-                self.status.eta_sec = (
-                    ((len(ids) - n) / self.status.rate) if self.status.rate > 0 else 0.0
-                )
                 self._ocr_submit(pool, pending, image_id, prepared)
                 if(len(pending) >= OCR_INFLIGHT):
                     done += self._ocr_drain(pending, errors, keep=OCR_WORKERS)
-                if(n % 10 == 0 or n == len(ids)):
-                    self._emit("index", self.status.as_wire())
+                # Finished reads, not submissions: a submitted screenshot is
+                # still being read for up to OCR_INFLIGHT more iterations.
+                finished = n - len(pending)
+                self.status.current = finished
+                self._progress(pace, finished, len(ids))
             done += self._ocr_drain(pending, errors)
         return done
 
@@ -696,8 +766,7 @@ class Indexer:
             log.exception("OCR backfill failed")
             self._emit("error", {"message": str(exc)})
         finally:
-            self.status.running = False
-            self.status.current_file = ""
+            self._idle()
             self._emit("index", self.status.as_wire())
             self._emit("scan-complete", {
                 "scanned": 0, "ingested": 0, "skipped": 0, "embedded": 0,
@@ -799,11 +868,22 @@ class Indexer:
         ids = self.store.images_missing_embedding(model, limit=limit)
         total = len(ids)
         done = 0
-        started = time.monotonic()
+        pace = Pace()
+        pace.tick(0)
+        if(total and not emit):
+            # Called from a scan: the progress is the scan's, so it goes out as
+            # `index`. It used to be silent, and after a model download the whole
+            # library is embedded here with the UI parked at "done".
+            self.status.total = total
+            self.status.current = 0
+            self.status.rate = 0.0
+            self.status.eta_sec = 0.0
+            self.status.stage = "embedding"
+            self._emit("index", self.status.as_wire())
         for start in range(0, total, BATCH_SIZE):
             if(self._stop.is_set()):
                 break
-            self._wait_while_paused()
+            self._wait_while_paused(pace)
             chunk = ids[start:start + BATCH_SIZE]
             batch_ids: list[int] = []
             batch_imgs: list[Image.Image] = []
@@ -822,16 +902,19 @@ class Indexer:
                 batch_imgs.append(small)
             # The live vector index belongs to the outgoing model during a swap.
             done += self._flush(batch_ids, batch_imgs, embedder=engine, notify=embedder is None)
+            pace.tick(done)
             if(emit):
-                self._emit("reindex", self._reindex_payload(model, done, total, started))
+                self._emit("reindex", self._reindex_payload(model, done, total, pace))
+            else:
+                self.status.current = done
+                self._progress(pace, done, total, force=True)
         return done
 
-    def _reindex_payload(self, model: str, done: int, total: int, started: float) -> dict:
+    def _reindex_payload(self, model: str, done: int, total: int, pace: Pace) -> dict:
         """Real numbers, not an estimate from a constant: the rate is measured
-        from the batches that have actually landed."""
-        elapsed = max(1e-6, time.monotonic() - started)
-        rate = done / elapsed
-        remaining = max(0, total - done)
+        from the batches that have actually landed, over the last half minute,
+        with pauses taken out."""
+        rate = pace.rate
         return {
             "active": True,
             "progress": round(100.0 * done / max(1, total), 1),
@@ -839,7 +922,7 @@ class Indexer:
             "current": done,
             "total": total,
             "rate": round(rate, 2),
-            "etaSec": int(remaining / rate) if rate > 0 else 0,
+            "etaSec": int(pace.eta(total - done)),
         }
 
     def run_model_backfill(self, model_id: str, embedder, on_done=None) -> int:

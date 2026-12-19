@@ -244,6 +244,12 @@ class Embedder:
                 return np.asarray(vecs, dtype=np.float32)
 
             if(self.spec.kind == "siglip"):
+                # SigLIP was trained on lowercase text and its tokenizer does not fold
+                # case: on the real library "Flower" found the right photos 3x worse
+                # than "flower", and "FLOWER" found nothing. Speech-to-text and phone
+                # keyboards both capitalise. `İ` first: Python lowercases it to
+                # `i` + a combining dot, which is two tokens.
+                items = [t.replace("İ", "i").lower() for t in items]
                 # SigLIP was trained with fixed-length padding; "longest" degrades it.
                 batch = self._processor(
                     text=items, padding="max_length", max_length=64,

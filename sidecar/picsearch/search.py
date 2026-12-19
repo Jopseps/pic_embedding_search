@@ -21,6 +21,7 @@ Design notes that are decisions, not accidents:
 
 from __future__ import annotations
 
+import itertools
 import json
 import logging
 import math
@@ -374,53 +375,127 @@ def fts_match_query(query: str) -> str | None:
     return " ".join('"' + t.replace('"', '""') + '"' for t in tokens)
 
 
-def fts_search(
-    store: Store,
-    query: str,
-    candidates: set[int] | None = None,
-    limit: int = FTS_DEPTH,
-) -> tuple[list[int], dict[int, str]]:
-    """BM25-ranked OCR matches: (ranked ids, id -> snippet)."""
-    match = fts_match_query(query)
-    if(match is None):
-        return [], {}
+# A word with more i's than this is matched as typed. Every i can be dotless, so a
+# token costs 2**n spellings; past three it is rare enough not to pay for.
+MAX_I_VARIANTS = 3
+# Under this many characters a prefix matches half the library.
+PREFIX_MIN_CHARS = 3
+# The prefix pass runs only when the passes before it found fewer photos than this.
+LOOSE_BELOW = 3
 
+
+def _i_spellings(token: str) -> list[str]:
+    """Every spelling of `token` with each `i` either dotted or dotless.
+
+    SQLite's `unicode61` folds `ş ç ğ ö ü` to their plain letter but leaves `ı`
+    alone, so someone typing "yardim" never found OCR text reading "yardım" — and
+    the reverse. Turkish OCR also produces both. The index cannot be changed
+    after the fact (it is built from the stored text), so the query carries the
+    alternatives instead.
+    """
+    token = token.replace("İ", "i").lower()
+    spots = [k for k, ch in enumerate(token) if ch in "iı"]
+    if(not spots or len(spots) > MAX_I_VARIANTS):
+        return [token]
+    out: list[str] = []
+    for combo in itertools.product("iı", repeat=len(spots)):
+        letters = list(token)
+        for k, ch in zip(spots, combo, strict=True):
+            letters[k] = ch
+        out.append("".join(letters))
+    return out
+
+
+def fts_loose_query(query: str, prefix: bool = True) -> str | None:
+    """`fts_match_query`, widened: each token also matches either spelling of its
+    `i`s and, with `prefix`, words that *start* with it.
+
+    The prefix is what makes search-as-you-type work (the box searches while the
+    word is half typed) and what lets "oyun" find "oyunu" and "oyunlar" — Turkish
+    hangs its grammar on the end of the word. Tokens are still ANDed, with an
+    explicit `AND`: FTS5 does not accept two bracketed groups side by side.
+    """
+    tokens = [t for t in re.split(r"[^\w'’]+", query, flags=re.UNICODE) if t]
+    if(not tokens):
+        return None
+    groups: list[str] = []
+    for token in tokens:
+        terms: list[str] = []
+        for spelling in _i_spellings(token):
+            quoted = '"' + spelling.replace('"', '""') + '"'
+            terms.append(quoted)
+            if(prefix and len(spelling) >= PREFIX_MIN_CHARS):
+                terms.append(quoted + "*")
+        groups.append(terms[0] if len(terms) == 1 else "(" + " OR ".join(terms) + ")")
+    return " AND ".join(groups)
+
+
+def _fts_rows(
+    store: Store, match: str, candidates: set[int] | None, limit: int
+) -> list[sqlite3.Row] | None:
     sql = (
         "SELECT ocr_fts.rowid AS id,"
         f" snippet(ocr_fts, 0, '', '', '…', {SNIPPET_TOKENS}) AS snip"
         " FROM ocr_fts WHERE ocr_fts MATCH ?"
     )
     args: list = [match]
-
     if(candidates is not None):
-        if(not candidates):
-            return [], {}
         # In SQL however many there are: filtering the top `limit` afterwards
         # dropped real matches whenever a common word filled the top 500 with
         # rows outside the filter.
         sql += " AND ocr_fts.rowid IN (SELECT value FROM json_each(?))"
         args.append(json.dumps(sorted(candidates)))
-
     # bm25() is negative and *more* negative is better, so ascending is
     # best-first. A DESC here would rank the worst matches at the top.
     sql += " ORDER BY bm25(ocr_fts) LIMIT ?"
     args.append(limit)
-
     try:
-        rows = list(store.conn().execute(sql, args))
+        return list(store.conn().execute(sql, args))
     except sqlite3.OperationalError as exc:
         # An unparseable MATCH is a bad query, not a broken server: the vector
         # leg still answers it.
         log.warning("FTS query %r rejected: %s", match, exc)
+        return None
+
+
+def fts_search(
+    store: Store,
+    query: str,
+    candidates: set[int] | None = None,
+    limit: int = FTS_DEPTH,
+) -> tuple[list[int], dict[int, str]]:
+    """BM25-ranked OCR matches: (ranked ids, id -> snippet).
+
+    Three passes, the words as typed first, so the order says how well each photo
+    matches rather than just that it does:
+
+    1. the words exactly as typed;
+    2. the same with either spelling of each `i` (Turkish `ı`), always run;
+    3. words that merely *start* with what was typed — only while the first two
+       found fewer than `LOOSE_BELOW` photos. It is what finds a half-typed word,
+       and without the limit "car" also returned every "card", "care" and "carbon".
+    """
+    exact = fts_match_query(query)
+    if(exact is None):
+        return [], {}
+    if(candidates is not None and not candidates):
         return [], {}
 
     ids: list[int] = []
     snippets: dict[int, str] = {}
-    for row in rows:
-        image_id = int(row["id"])
-        ids.append(image_id)
-        snippets[image_id] = row["snip"]
-    return ids, snippets
+    passes = (exact, fts_loose_query(query, prefix=False), fts_loose_query(query))
+    for n, match in enumerate(passes):
+        if(match is None or (n == 2 and len(ids) >= LOOSE_BELOW)):
+            continue
+        rows = _fts_rows(store, match, candidates, limit)
+        if(rows is None):
+            continue
+        for row in rows:
+            image_id = int(row["id"])
+            if(image_id not in snippets):
+                ids.append(image_id)
+                snippets[image_id] = row["snip"]
+    return ids[:limit], {i: snippets[i] for i in ids[:limit]}
 
 
 # ---------------------------------------------------------------------------
@@ -443,6 +518,27 @@ SMART_FLAT_Z = 2.5
 SMART_MIN_KEEP = 3
 # Threshold mode's 100%: this many noise widths above the typical score.
 THRESHOLD_FULL_Z = 6.0
+# What a visual leg that does not stand out is worth against OCR hits. Measured on
+# the real library: anything from 0.2 to 0.6 gave the same result; 1.0 (the old
+# behaviour) buried exact word matches, 0.0 lost visual matches that happen to
+# share a word with the query.
+WEAK_VISUAL_WEIGHT = 0.5
+
+
+def _noise_of(ranked: list[tuple[int, float]]) -> tuple[list[tuple[int, float]], float, float]:
+    """(finite hits, median, noise width) of a best-first cosine list.
+
+    The median is what the query scores on an image that has nothing to do with
+    it; the MAD is how much that wobbles."""
+    # A non-finite score would make the floor NaN, and every comparison against
+    # NaN is false: the cutoff would return nothing at all.
+    ranked = [hit for hit in ranked if math.isfinite(hit[1])]
+    if(len(ranked) < CUTOFF_MIN_CANDIDATES):
+        return ranked, 0.0, 0.0
+    scores = np.array([s for _, s in ranked])
+    median = float(np.median(scores))
+    noise = float(np.median(np.abs(scores - median))) * 1.4826  # MAD -> std dev
+    return ranked, median, noise
 
 
 def strong_matches(
@@ -451,24 +547,18 @@ def strong_matches(
     """The head of a best-first cosine list that stands clear of the pack.
 
     Never a fixed cosine: SigLIP's scores bunch near 0.1 and shift per model,
-    language and query. The yardstick is the query's own noise — the median is
-    what it scores on an image that has nothing to do with it, the MAD is how
-    much that wobbles — so a hit "z noise widths above typical" means the same
-    for "cat", "kedi" and a different model. SigLIP's own sigmoid probability
-    is no use here: real cats scored 0.2% on it.
+    language and query. The yardstick is the query's own noise — a hit "z noise
+    widths above typical" means the same for "cat", "kedi" and a different
+    model. SigLIP's own sigmoid probability is no use here: real cats scored
+    0.2% on it.
 
     Threshold maps `strictness` 0-100 onto 0-THRESHOLD_FULL_Z noise widths.
     """
     if(mode not in ("smart", "threshold")):
         return ranked
-    # A non-finite score would make the floor NaN, and every comparison against
-    # NaN is false: the cutoff would return nothing at all.
-    ranked = [hit for hit in ranked if math.isfinite(hit[1])]
+    ranked, median, noise = _noise_of(ranked)
     if(len(ranked) < CUTOFF_MIN_CANDIDATES):
         return ranked
-    scores = np.array([s for _, s in ranked])
-    median = float(np.median(scores))
-    noise = float(np.median(np.abs(scores - median))) * 1.4826  # MAD -> std dev
 
     if(mode == "threshold"):
         z = THRESHOLD_FULL_Z * min(100, max(0, strictness)) / 100.0
@@ -480,6 +570,25 @@ def strong_matches(
         return [hit for hit in ranked if hit[1] >= floor]
     kept = [hit for hit in ranked if hit[1] >= median + SMART_Z * noise]
     return kept if len(kept) >= SMART_MIN_KEEP else ranked[:SMART_MIN_KEEP]
+
+
+def stands_out(ranked: list[tuple[int, float]], mode: str) -> bool:
+    """False when `strong_matches` had nothing that clears the noise and fell back
+    to showing the top of the list anyway (the flat floor, or SMART_MIN_KEEP).
+
+    Those fallbacks exist so a query never comes back empty. They are not
+    evidence: for "decryption" the three best *pictures* are three arbitrary
+    ones, and at equal weight they tied with the one screenshot that contains the
+    word and pushed it down the list.
+    """
+    if(mode != "smart"):
+        return True
+    ranked, median, noise = _noise_of(ranked)
+    if(len(ranked) < CUTOFF_MIN_CANDIDATES):
+        return True
+    if(noise <= 0 or (ranked[0][1] - median) / noise < SMART_FLAT_Z):
+        return False
+    return sum(1 for _, sc in ranked if sc >= median + SMART_Z * noise) >= SMART_MIN_KEEP
 
 
 # ---------------------------------------------------------------------------
@@ -692,6 +801,11 @@ class Searcher:
             # Only the visual leg is cut. A photo whose OCR text matches the
             # query is a match whatever its cosine says.
             kept = strong_matches(vector_ranked, params.match_mode, params.strictness)
+            if(text_ranked and not stands_out(vector_ranked, params.match_mode)):
+                # The visual leg is only filler here. It stays (a screenshot that
+                # *looks* like the query is still worth showing) but ranks below
+                # the photos whose text matches. See `WEAK_VISUAL_WEIGHT`.
+                weights = (weights[0] * WEAK_VISUAL_WEIGHT, weights[1])
             ranked = rrf_merge([[i for i, _ in kept], text_ranked], weights=weights)
         weak = len(everything) - len(ranked)
         if(params.order != RELEVANCE):
