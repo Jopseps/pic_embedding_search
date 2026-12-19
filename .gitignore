@@ -43,3 +43,6 @@ Thumbs.db
 
 .graphify
 graphify_out/
+
+# private search eval (photo ids from the owner library)
+sidecar/evals/
