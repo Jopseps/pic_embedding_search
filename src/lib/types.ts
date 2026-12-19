@@ -122,6 +122,11 @@ export interface OcrLanguage{
     label: MessageKey;
 }
 
+/** What the indexer is doing now. "" when idle. `current`/`total` count that
+ *  stage's own work, and `total` can shrink after "checking" (unchanged files
+ *  are dropped), so the bar is only comparable within one stage. */
+export type IndexStage = "" | "walking" | "checking" | "reading" | "embedding" | "ocr";
+
 export interface IndexingStatus{
     current: number;
     total: number;
@@ -133,6 +138,7 @@ export interface IndexingStatus{
     /** Work in flight. `current >= total` alone reads "done" while the batch
      *  is still being embedded and OCR'd, and before a scan's walk has a total. */
     running: boolean;
+    stage: IndexStage;
 }
 
 export interface ReindexStatus{

@@ -596,8 +596,9 @@ export const useStore = create<State & Actions>((set, get) => ({
             paused: false,
             currentFile: "IMG_9931.heic",
             running: true,
+            stage: "reading",
         }
-        : { current: 0, total: 0, rate: 0, etaSec: 0, paused: false, currentFile: "", running: false },
+        : { current: 0, total: 0, rate: 0, etaSec: 0, paused: false, currentFile: "", running: false, stage: "" },
     indexingPanelOpen: false,
     reindex: { active: false, progress: 0, modelName: "", current: 0, total: 0, rate: 0, etaSec: 0 },
     pendingModelId: null,
@@ -1330,6 +1331,7 @@ export const useStore = create<State & Actions>((set, get) => ({
                         paused: event.paused,
                         currentFile: event.currentFile,
                         running: event.running,
+                        stage: event.stage,
                     },
                 });
             }else if(event.type === "reindex"){
@@ -1440,6 +1442,7 @@ export const useStore = create<State & Actions>((set, get) => ({
                     etaSec: Math.round((s.indexing.total - current) / rate),
                     currentFile: files[current % files.length] as string,
                     running: current < s.indexing.total,
+                    stage: current < s.indexing.total ? (Math.floor(current / 40) % 5 === 4 ? "ocr" : "reading") : "",
                 },
             };
         });

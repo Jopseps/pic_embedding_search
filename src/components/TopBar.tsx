@@ -4,9 +4,19 @@ import { SORT_OPTIONS } from "../lib/catalog";
 import { fmtCount, fmtDecimal, fmtEta } from "../lib/format";
 import { fmtBytes, fmtTransfer } from "../lib/transfer";
 import { useT } from "../lib/i18n/useT";
+import type { MessageKey } from "../lib/i18n";
+import type { IndexStage } from "../lib/types";
 import { Icon } from "./Icon";
 
 const RING_CIRCUMFERENCE = 37.7;
+
+const STAGE_LABEL: Record<Exclude<IndexStage, "">, MessageKey> = {
+    walking: "indexing.stage.walking",
+    checking: "indexing.stage.checking",
+    reading: "indexing.stage.reading",
+    embedding: "indexing.stage.embedding",
+    ocr: "indexing.stage.ocr",
+};
 
 /** Close a popover on a press outside `ref` or on Escape. Capture, and Escape
  *  stopped: App's own Escape would otherwise also clear the query. */
@@ -531,6 +541,11 @@ function IndexingIndicator(){
                         </div>
                     ) : (
                         <>
+                            {indexing.stage !== "" ? (
+                                <div className="mb-[calc(10px*var(--ui-scale))] text-[calc(12.5px*var(--ui-scale))] text-fg">
+                                    {t(STAGE_LABEL[indexing.stage])}
+                                </div>
+                            ) : null}
                             {indexing.currentFile !== "" ? (
                                 <>
                                     <div className="mb-2 text-[calc(12px*var(--ui-scale))] text-fg-faint">{t("indexing.currentFile")}</div>

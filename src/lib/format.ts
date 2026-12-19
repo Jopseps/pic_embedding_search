@@ -20,9 +20,12 @@ export function fmtEta(sec: number): string{
     if(sec < 60){
         return t("format.seconds", { n: Math.round(sec) });
     }
-    const m = Math.floor(sec / 60);
-    const s = Math.round(sec % 60);
-    return t("format.minutesSeconds", { m, s });
+    // Round once, so 59.6 s of the last minute carries instead of printing "60 s".
+    const whole = Math.round(sec);
+    if(whole >= 3600){
+        return t("format.hoursMinutes", { h: Math.floor(whole / 3600), m: Math.floor((whole % 3600) / 60) });
+    }
+    return t("format.minutesSeconds", { m: Math.floor(whole / 60), s: whole % 60 });
 }
 
 export function fmtGb(gb: number): string{
