@@ -138,3 +138,34 @@ def test_batching_is_transparent():
     one_batch = emb.embed_pil(images, batch_size=64)
     many_batches = emb.embed_pil(images, batch_size=2)
     np.testing.assert_allclose(one_batch, many_batches, atol=1e-2)
+
+
+# -- query text ---------------------------------------------------------------
+
+class _SeenText:
+    """Stands in for a SigLIP processor + model; remembers the text it was given."""
+
+    def __init__(self):
+        self.seen: list[str] = []
+
+    def __call__(self, text, **_kw):
+        self.seen = list(text)
+        return {}
+
+
+def test_siglip_text_is_lowercased_before_the_tokenizer(monkeypatch):
+    """SigLIP was trained on lowercase text. On the real library "Flower" found the
+    right photos three times worse than "flower", and "FLOWER" found nothing."""
+    import picsearch.embed as embed_mod
+
+    emb = Embedder("siglip2-base-patch16-224")
+    proc = _SeenText()
+    emb._processor = proc
+    emb._model = type("M", (), {"get_text_features": lambda self, **kw: np.ones((2, 4))})()
+    monkeypatch.setattr(emb, "load", lambda: None)
+    monkeypatch.setattr(embed_mod, "_features_to_numpy", lambda f: np.asarray(f, dtype=np.float32))
+    monkeypatch.setattr(Embedder, "device", property(lambda self: "cpu"))
+
+    emb.embed_text(["Flower", "ÇİÇEK İstanbul"])
+    # `İ` must become a plain `i`, not `i` + a combining dot.
+    assert proc.seen == ["flower", "çiçek istanbul"]

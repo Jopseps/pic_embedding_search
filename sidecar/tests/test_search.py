@@ -20,6 +20,7 @@ import pytest
 from fastapi.testclient import TestClient
 from PIL import Image
 
+from picsearch import search as search_mod
 from picsearch import system
 from picsearch.index import Indexer
 from picsearch.search import (
@@ -28,10 +29,12 @@ from picsearch.search import (
     VectorIndex,
     build_filter_sql,
     candidate_ids,
+    fts_loose_query,
     fts_match_query,
     fts_search,
     leg_weights,
     rrf_merge,
+    stands_out,
     strong_matches,
 )
 from picsearch.server import TOKEN_HEADER, AppState, create_app
@@ -1030,3 +1033,120 @@ def test_windows_with_pywin32_uses_the_recycle_bin_api(monkeypatch):
     monkeypatch.setattr(system, "WINDOWS", True)
     monkeypatch.setattr(pkg, "send2trash", fake)
     assert system.trash_backend() is fake
+
+
+# ---------------------------------------------------------------------------
+# Looser text matching: half-typed words, Turkish i, exact words first
+# ---------------------------------------------------------------------------
+
+def test_loose_query_adds_prefixes_and_both_is():
+    assert fts_loose_query("sanat") == '("sanat" OR "sanat"*)'
+    # Every i can be dotless, so "yardim" must find OCR text that reads "yardım".
+    loose = fts_loose_query("yardim")
+    assert '"yardım"' in loose and '"yardim"*' in loose
+    # Groups are joined with an explicit AND; FTS5 rejects two bracketed groups side by side.
+    assert fts_loose_query("sanat yardim").startswith('("sanat" OR "sanat"*) AND (')
+    assert fts_loose_query("of") == '"of"'                 # too short for a prefix
+    assert fts_loose_query("  ") is None
+
+
+def test_loose_query_still_defuses_fts5_syntax():
+    loose = fts_loose_query('build* OR -failed "x"')
+    assert "NEAR" not in loose and "-" not in loose
+    assert '"x"' in loose
+
+
+def test_loose_query_leaves_a_very_i_heavy_word_as_typed():
+    word = "iiiiiiii"                                      # 2**8 spellings would be absurd
+    assert fts_loose_query(word, prefix=False) == f'"{word}"'
+
+
+def test_fts_search_finds_a_half_typed_word(app_state):
+    hit, miss, _rest = shot_ids(app_state)
+    app_state.store.put_ocr(hit, "fake", "eng", "Antisslopedi sayfasi")
+    app_state.store.put_ocr(miss, "fake", "eng", "a note about gardening")
+    ids, _ = fts_search(app_state.store, "antiss")
+    assert ids == [hit]
+
+
+def test_fts_search_finds_dotless_i_from_an_ascii_query_and_back(app_state):
+    first, second, _rest = shot_ids(app_state)
+    app_state.store.put_ocr(first, "fake", "tur+eng", "kaydedin, yardım için tıklayın")
+    app_state.store.put_ocr(second, "fake", "tur+eng", "yardim")
+    ids, _ = fts_search(app_state.store, "yardim")
+    assert set(ids) == {first, second}
+    assert ids[0] == second                      # the spelling that was typed comes first
+    ids, _ = fts_search(app_state.store, "yardım")
+    assert set(ids) == {first, second}
+
+
+def test_fts_search_puts_the_exact_word_before_longer_words(app_state):
+    first, second, third = shot_ids(app_state)
+    app_state.store.put_ocr(first, "fake", "eng", "sanatçı sanatçı sanatçı sanatçı sanatçı")
+    app_state.store.put_ocr(second, "fake", "eng", "sanat")
+    app_state.store.put_ocr(third, "fake", "eng", "something else")
+    ids, _ = fts_search(app_state.store, "sanat")
+    assert ids == [second, first]
+
+
+def test_fts_search_does_not_widen_a_word_that_already_matches_well(app_state):
+    """Without the limit "car" also returned every "card", "care" and "carbon"."""
+    shots = shot_ids(app_state)
+    for image_id in shots:
+        app_state.store.put_ocr(image_id, "fake", "eng", "my car")
+    other = [
+        int(r["id"]) for r in app_state.store.conn().execute(
+            "SELECT id FROM images WHERE is_screenshot = 0 ORDER BY id LIMIT 2"
+        )
+    ]
+    for image_id in other:
+        app_state.store.put_ocr(image_id, "fake", "eng", "a credit card")
+    ids, _ = fts_search(app_state.store, "car")
+    assert set(ids) == set(shots)
+
+
+# ---------------------------------------------------------------------------
+# A visual leg that does not stand out must not outrank an exact text match
+# ---------------------------------------------------------------------------
+
+def _scores(values):
+    return [(i + 1, v) for i, v in enumerate(values)]
+
+
+def test_stands_out_is_true_for_a_clear_winner():
+    flat = [0.10 + 0.001 * (i % 7) for i in range(60)]
+    assert stands_out(_scores([0.40, 0.39, 0.38, *flat]), "smart") is True
+
+
+def test_stands_out_is_false_when_the_top_is_just_the_pack():
+    flat = [0.10 + 0.001 * (i % 7) for i in range(60)]
+    assert stands_out(_scores(sorted(flat, reverse=True)), "smart") is False
+
+
+def test_stands_out_is_false_when_too_few_clear_the_noise():
+    flat = [0.10 + 0.001 * (i % 7) for i in range(60)]
+    assert stands_out(_scores([0.40, *flat]), "smart") is False         # 1 < SMART_MIN_KEEP
+
+
+def test_stands_out_does_not_judge_a_short_list_or_other_modes():
+    assert stands_out(_scores([0.2, 0.1]), "smart") is True
+    pack = _scores(sorted([0.10 + 0.001 * (i % 7) for i in range(60)], reverse=True))
+    assert stands_out(pack, "threshold") is True
+
+
+def test_arbitrary_visual_hits_do_not_outrank_the_photo_whose_text_matches(app_state, monkeypatch):
+    """"decryption" has no look. The three best *pictures* for it are arbitrary,
+    and used to tie with the one screenshot containing the word, ahead of it."""
+    rows = app_state.store.conn().execute("SELECT id FROM images ORDER BY id")
+    ids = [int(r["id"]) for r in rows]
+    target = ids[-1]                                      # highest id: loses every tie
+    app_state.store.put_ocr(target, "fake", "eng", "decryption failed")
+    monkeypatch.setattr(search_mod, "CUTOFF_MIN_CANDIDATES", 5)
+    flat = [(i, 0.100 + 0.001 * k) for k, i in enumerate(reversed(ids[:-1]))]
+    flat.append((target, 0.0))
+    best_first = sorted(flat, key=lambda h: -h[1])
+    monkeypatch.setattr(Searcher, "_vector_search", lambda self, q, c, b, full=False: best_first)
+    assert stands_out(best_first, "smart") is False
+
+    result = app_state.searcher.search(SearchParams(q="decryption", match_mode="smart"))
+    assert result["items"][0]["id"] == target

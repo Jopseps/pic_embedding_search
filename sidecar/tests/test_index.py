@@ -521,3 +521,41 @@ def test_a_rescan_asked_for_while_busy_runs_later(indexer: Indexer, store: Store
     indexer.join(30)
     assert store.image_count() == 20
     assert indexer.rescan_if_pending() is False          # asked for once, ran once
+
+
+# -- progress numbers ---------------------------------------------------------
+
+def test_a_rescan_counts_only_the_work_that_is_left(indexer: Indexer, library):
+    """20 unchanged files and 2 new ones is a 2-photo job. Counting the skipped
+    files made the rate look like thousands per second and the ETA like zero."""
+    indexer.scan([(library, True)])
+    make_photo(library / "new_a.jpg", color=(11, 99, 33))
+    make_photo(library / "new_b.jpg", color=(22, 88, 44))
+
+    seen: list[dict] = []
+    indexer.on_event = lambda kind, payload: seen.append(payload) if kind == "index" else None
+    report = indexer.scan([(library, True)])
+
+    assert report.ingested == 2
+    assert report.skipped == 20
+    assert report.scanned == 22
+    reading = [p for p in seen if p["stage"] in ("reading", "embedding", "ocr")]
+    assert reading and all(p["total"] == 2 for p in reading)
+    stages = [p["stage"] for p in seen]
+    assert stages[0] == "walking"
+    assert "checking" in stages
+    assert seen[-1]["stage"] == "" and seen[-1]["running"] is False
+
+
+def test_the_count_is_finished_photos_not_started_ones(indexer: Indexer, library):
+    """`current` must not run ahead of a batch the GPU has not finished."""
+    from picsearch.embed import BATCH_SIZE
+
+    assert 20 < BATCH_SIZE                 # the library fits in one batch
+    reading: list[int] = []
+    indexer.on_event = lambda kind, payload: (
+        reading.append(payload["current"])
+        if kind == "index" and payload["stage"] == "reading" else None
+    )
+    indexer.scan([(library, True)])
+    assert reading and set(reading) == {0}
